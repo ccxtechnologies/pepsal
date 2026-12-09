@@ -75,6 +75,7 @@ struct ipv4_packet{
 static int DEBUG = 0;
 static int background = 0;
 static int fastopen = 0;
+static int summary_log = 0;
 static int gcc_interval = PEP_GCC_INTERVAL;
 static int pending_conn_lifetime = PEP_PENDING_CONN_LIFETIME;
 static int portnum = PEP_DEFAULT_PORT;
@@ -198,7 +199,7 @@ static void __pep_warning(const char *function, int line, const char *fmt, ...)
 
 static void usage(char *name)
 {
-		fprintf(stderr,"Usage: %s [-V] [-h] [-v] [-d] [-f]"
+		fprintf(stderr,"Usage: %s [-V] [-h] [-v] [-d] [-f] [-s]"
 						" [-m egress mark] [-n ingress mark]"
 						" [-a egress tcp congestion algorithm] [-b ingress tcp congestion algorithm]"
 						" [-u mtu of ingress device]"
@@ -261,6 +262,43 @@ static void logger_fn(void)
 		struct tcp_info tcp_info;
 
 		PEP_DEBUG("Logger invoked!");
+
+		if (summary_log) {
+				unsigned int active_connections = 0;
+				double rtt_sum = 0.0, cwnd_sum = 0.0, rate_sum = 0.0;
+				double avg_rtt = 0.0, avg_cwnd = 0.0, avg_rate = 0.0;
+
+				SYNTAB_LOCK_READ();
+				tm = time(NULL);
+				syntab_foreach_connection(proxy) {
+						active_connections++;
+						if (proxy->dst.fd >= 0) {
+								tcp_info_length = sizeof(tcp_info);
+								if (getsockopt(proxy->dst.fd, IPPROTO_TCP, TCP_INFO,
+												(void *)&tcp_info, (socklen_t *)&tcp_info_length) == 0) {
+										rtt_sum += (double)tcp_info.tcpi_rtt;
+										cwnd_sum += (double)tcp_info.tcpi_snd_cwnd;
+										rate_sum += (double)tcp_info.tcpi_delivery_rate;
+								}
+						}
+				}
+				SYNTAB_UNLOCK_READ();
+
+				if (active_connections > 0) {
+						avg_rtt = rtt_sum / active_connections;
+						avg_cwnd = cwnd_sum / active_connections;
+						avg_rate = rate_sum / active_connections;
+				}
+
+				fprintf(logger.file,
+						"{\"time\":%.f,\"active_connections\":%u,"
+						"\"rtt\":%.3f,\"cwnd\":%.3f,\"delivery_rate\":%.3f}\n",
+						difftime(tm, (time_t) 0), active_connections,
+						avg_rtt, avg_cwnd, avg_rate);
+				fflush(logger.file);
+				return;
+		}
+
 		SYNTAB_LOCK_READ();
 		tm = time(NULL);
 		fprintf(logger.file, "{\"time\":%.f,\"proxies\":[",difftime(tm, (time_t) 0));
@@ -1228,6 +1266,7 @@ int main(int argc, char *argv[])
 						{"verbose", 1, 0, 'v'},
 						{"help", 0, 0, 'h'},
 						{"fastopen", 0, 0, 'f'},
+						{"summary", 0, 0, 's'},
 						{"port", 1, 0, 'p'},
 						{"version", 0, 0, 'V'},
 						{"address", 1, 0, 'a'},
@@ -1238,7 +1277,7 @@ int main(int argc, char *argv[])
 						{0, 0, 0, 0}
 				};
 
-				c = getopt_long(argc, argv, "dvVhfp:l:g:t:c:m:n:a:b:u:",
+				c = getopt_long(argc, argv, "dvVhfsp:l:g:t:c:m:n:a:b:u:",
 								long_options, &option_index);
 				if (c == -1)
 						break;
@@ -1255,6 +1294,9 @@ int main(int argc, char *argv[])
 								break;
 						case 'f':
 								fastopen = 1;
+								break;
+						case 's':
+								summary_log = 1;
 								break;
 						case 'p':
 								portnum = atoi(optarg);
